@@ -1,8 +1,3 @@
-"""
-Extract Insights Module - Đánh giá hàm f trên tập train và tạo evaluation tools
-Phân tích điểm yếu của hàm f để guide LLM sampling trong sampler.py
-"""
-
 import os
 import pandas as pd
 import numpy as np
@@ -14,28 +9,20 @@ from dataclasses import dataclass
 from llmsr import code_manipulation
 from llmsr import evaluator
 import logging
+import scipy.stats as stats
 
-# Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-
 @dataclass
 class EvaluationResult:
-    """Kết quả đánh giá từ evaluation tool"""
-
     tool_name: str
-    score: float
+    stats: Dict[str, Any]
     details: str
-    passed: bool
-    weaknesses: List[str]
-    suggestions: List[str]
-
+    reason: str
 
 @dataclass
 class FunctionAnalysis:
-    """Phân tích toàn diện về hàm f"""
-
     function_code: str
     dataset_performance: Dict[str, Any]
     evaluation_results: List[EvaluationResult]
@@ -43,30 +30,22 @@ class FunctionAnalysis:
     improvement_suggestions: List[str]
     confidence_score: float
 
-
 class DatasetLoader:
-    """Load và prepare training datasets"""
-
     def __init__(self, data_root: str = "data"):
         self.data_root = data_root
 
-    def load_train_dataset(self, problem_name: str) -> Tuple[np.ndarray, np.ndarray]:
-        """Load training dataset cho problem cụ thể"""
+    def load_train_dataset(self, problem_name: str, T: int = 100) -> Tuple[np.ndarray, np.ndarray]:
         train_path = os.path.join(self.data_root, problem_name, "train.csv")
-
         if not os.path.exists(train_path):
             raise FileNotFoundError(f"Training data not found: {train_path}")
-
         df = pd.read_csv(train_path)
+        if T is not None:
+            df = df.sample(min(T, len(df)), random_state=42)
         logger.info(f"Loaded {len(df)} training samples from {train_path}")
-
-        # Assume columns: features (X), target (y)
-        # Adjust column names based on actual dataset structure
         if "target" in df.columns:
             X = df.drop("target", axis=1).values
             y = df["target"].values
         else:
-            # Try common naming conventions
             target_cols = [
                 col
                 for col in df.columns
@@ -76,14 +55,11 @@ class DatasetLoader:
                 y = df[target_cols[0]].values
                 X = df.drop(target_cols[0], axis=1).values
             else:
-                # Assume last column is target
                 y = df.iloc[:, -1].values
                 X = df.iloc[:, :-1].values
-
         return X, y
 
     def get_available_datasets(self) -> List[str]:
-        """Get list of available datasets"""
         datasets = []
         if os.path.exists(self.data_root):
             for item in os.listdir(self.data_root):
@@ -92,20 +68,13 @@ class DatasetLoader:
                     datasets.append(item)
         return datasets
 
-
 class FunctionSandbox:
-    """Sandbox environment để chạy functions safely"""
-
     def __init__(self, timeout_seconds: int = 30):
         self.timeout_seconds = timeout_seconds
 
     def execute_function(
         self, function_code: str, X: np.ndarray
     ) -> Tuple[np.ndarray, bool, str]:
-        """
-        Execute function trên dataset trong sandbox environment
-        Returns: (predictions, success, error_message)
-        """
         try:
             result_queue = multiprocessing.Queue()
             process = multiprocessing.Process(
@@ -113,28 +82,21 @@ class FunctionSandbox:
             )
             process.start()
             process.join(timeout=self.timeout_seconds)
-
             if process.is_alive():
                 process.terminate()
                 process.join()
                 return np.array([]), False, "Function execution timeout"
-
-            # Get results from queue
             for _ in range(5):
                 if not result_queue.empty():
                     predictions, success, error_msg = result_queue.get_nowait()
                     return predictions, success, error_msg
                 time.sleep(0.1)
-
             return np.array([]), False, "No results returned"
-
         except Exception as e:
             return np.array([]), False, f"Sandbox execution error: {str(e)}"
 
     def _run_function_safe(self, function_code: str, X: np.ndarray, result_queue):
-        """Safe function execution trong subprocess"""
         try:
-            # Create execution environment
             exec_globals = {
                 "np": np,
                 "numpy": np,
@@ -146,17 +108,11 @@ class FunctionSandbox:
                 "max": max,
                 "min": min,
             }
-
-            # Execute function code
             exec(function_code, exec_globals)
-
-            # Extract function name
             program = code_manipulation.text_to_program(function_code)
             if len(program.functions) > 0:
                 func_name = program.functions[0].name
                 func = exec_globals[func_name]
-
-                # Run function on each sample
                 predictions = []
                 for i in range(len(X)):
                     try:
@@ -167,255 +123,164 @@ class FunctionSandbox:
                         predictions.append(result)
                     except Exception as e:
                         predictions.append(np.nan)
-
                 predictions = np.array(predictions)
                 result_queue.put((predictions, True, ""))
             else:
                 result_queue.put((np.array([]), False, "No function found in code"))
-
         except Exception as e:
             result_queue.put((np.array([]), False, f"Execution error: {str(e)}"))
 
-
 class EvaluationToolGenerator:
-    """Generate evaluation tools using LLM để tìm điểm yếu của function"""
-
-    def __init__(self, llm_client=None):
+    def __init__(self, llm_client):
         self.llm_client = llm_client
 
     def generate_evaluation_tools(
-        self, function_code: str, predictions: np.ndarray, ground_truth: np.ndarray
+        self, function_code: str, analysis: Dict, samples_str: str = None
     ) -> List[Dict]:
-        """Generate evaluation tools dựa trên function behavior"""
-
         if self.llm_client is None:
-            return self._get_default_evaluation_tools()
+            raise ValueError("LLM client is required for tool generation")
+        prompt = self._create_tool_generation_prompt(function_code, analysis, samples_str)
+        if hasattr(self.llm_client, "draw_samples"):
+            response = self.llm_client.draw_samples(prompt)[0]
+        else:
+            response = str(self.llm_client.generate(prompt))
+        tools = self._parse_llm_tools_response(response)
+        return tools
 
-        # Analyze prediction patterns
-        analysis = self._analyze_predictions(predictions, ground_truth)
-
-        # Create LLM prompt for tool generation
-        prompt = self._create_tool_generation_prompt(function_code, analysis)
-
+    def _parse_llm_tools_response(self, response: str) -> List[Dict]:
         try:
-            if hasattr(self.llm_client, "draw_samples"):
-                response = self.llm_client.draw_samples(prompt)[0]
-            else:
-                response = str(self.llm_client.generate(prompt))
-
-            # Parse LLM response to extract tools
-            tools = self._parse_llm_tools_response(response)
-            return tools
-
+            start_idx = response.find("{")
+            end_idx = response.rfind("}") + 1
+            if start_idx != -1 and end_idx != -1:
+                json_str = response[start_idx:end_idx]
+                parsed = json.loads(json_str)
+                return parsed.get("evaluation_tools", [])
         except Exception as e:
-            logger.warning(f"LLM tool generation failed: {e}, using default tools")
-            return self._get_default_evaluation_tools()
+            logger.warning(f"Failed to parse LLM tools response: {e}")
+        return []
 
-    def _analyze_predictions(
-        self, predictions: np.ndarray, ground_truth: np.ndarray
-    ) -> Dict:
-        """Analyze prediction patterns để identify weaknesses"""
-        valid_mask = ~(np.isnan(predictions) | np.isnan(ground_truth))
-        valid_pred = predictions[valid_mask]
-        valid_gt = ground_truth[valid_mask]
-
-        if len(valid_pred) == 0:
-            return {"error": "No valid predictions"}
-
-        analysis = {
-            "total_samples": len(predictions),
-            "valid_samples": len(valid_pred),
-            "nan_rate": 1 - len(valid_pred) / len(predictions),
-            "mse": np.mean((valid_pred - valid_gt) ** 2),
-            "mae": np.mean(np.abs(valid_pred - valid_gt)),
-            "correlation": (
-                np.corrcoef(valid_pred, valid_gt)[0, 1] if len(valid_pred) > 1 else 0
-            ),
-            "prediction_range": [float(np.min(valid_pred)), float(np.max(valid_pred))],
-            "gt_range": [float(np.min(valid_gt)), float(np.max(valid_gt))],
-            "bias": np.mean(valid_pred - valid_gt),
-            "std_error": np.std(valid_pred - valid_gt),
-        }
-
-        return analysis
-
-    def _create_tool_generation_prompt(self, function_code: str, analysis: Dict) -> str:
-        """Create prompt cho LLM để generate evaluation tools"""
-
+    def _create_tool_generation_prompt(self, function_code: str, analysis: Dict, samples_str: str = None) -> str:
+        samples_section = ""
+        if samples_str:
+            samples_section = f"""
+Here are up to {len(samples_str.split('\n'))} sample data points from the training dataset, including input features (X), true target (y), and computed residual (r = y - f(X)). Use these to understand the data structure, feature ranges, residual patterns, and potential issues like heteroscedasticity, non-linearity, or outliers:
+{samples_str}
+"""
         prompt = f"""
-Analyze the following function and its performance to create evaluation tools:
+You are an expert in machine learning and statistical analysis. Your task is to analyze the given function code (which implements a prediction function f(X) -> y) and its performance measured by MSE on a subset of training data. {samples_section}
 
 FUNCTION CODE:
 {function_code}
 
-PERFORMANCE ANALYSIS:
-- Total samples: {analysis.get('total_samples', 0)}
-- Valid predictions: {analysis.get('valid_samples', 0)}
-- NaN rate: {analysis.get('nan_rate', 0):.3f}
-- MSE: {analysis.get('mse', float('inf')):.6f}
-- MAE: {analysis.get('mae', float('inf')):.6f}
-- Correlation: {analysis.get('correlation', 0):.3f}
-- Prediction range: {analysis.get('prediction_range', [0, 0])}
-- Ground truth range: {analysis.get('gt_range', [0, 0])}
-- Bias: {analysis.get('bias', 0):.6f}
-- Std error: {analysis.get('std_error', 0):.6f}
+PERFORMANCE METRIC:
+MSE: {analysis.get('mse', float('inf')):.6f}
 
-Create evaluation tools to identify weaknesses. Return JSON format:
+Based on the function code, MSE, and sample data (if provided), generate 3-5 evaluation tools that compute additional statistics on the full array of residuals (np.ndarray). Each tool should help identify specific weaknesses in the function, such as bias, variance, non-normality, correlations with features, or other patterns that explain why the MSE might be high or how to improve the model.
+
+Important guidelines for generating tools:
+- Each tool must output a dictionary 'stats' with computed metrics (e.g., {'bias': mean_res, 'p_value': p_val}).
+- The test_code must be executable Python code using numpy (np), scipy.stats (stats), and the 'residuals' array.
+- Focus on statistics that provide actionable insights for improvement, e.g., tests for linearity, homoscedasticity, feature-specific errors.
+- If samples are provided, infer data characteristics (e.g., number of features, value ranges) to suggest relevant tools, like feature-wise correlations if multi-dimensional X.
+- Reason should explain why this tool is useful given the context, and how it helps guide function improvements.
+- Avoid redundant tools; vary them to cover different aspects (accuracy, robustness, distribution, etc.).
+- Do not hardcode thresholds or judgments in test_code; just compute stats.
+
+Return strictly in JSON format without additional text:
 {{
     "evaluation_tools": [
         {{
-            "name": "accuracy_assessment",
-            "description": "Evaluate prediction accuracy",
-            "test_code": "score = 1.0 / (1.0 + mse); passed = score > 0.8; details = f'Accuracy score: {{score:.3f}}'",
-            "expected_behavior": "High accuracy with low MSE"
+            "name": "bias_assessment",
+            "description": "Assess systematic bias in predictions",
+            "test_code": "valid_res = residuals[~np.isnan(residuals)]; mean_res = np.mean(valid_res); t_stat, p_value = stats.ttest_1samp(valid_res, 0) if len(valid_res) > 1 else (np.nan, np.nan); stats = {{'mean_residual': mean_res, 't_stat': t_stat, 'p_value': p_value}}; details = f'Mean residual: {{mean_res:.6f}}, p-value: {{p_value:.4f}}'",
+            "reason": "Detects if residuals are systematically non-zero, indicating bias that could be fixed by adding constants or recalibrating."
         }},
         {{
-            "name": "robustness_test",  
-            "description": "Test function robustness",
-            "test_code": "nan_penalty = nan_rate * 10; score = max(0, 1 - nan_penalty); passed = nan_rate < 0.1; details = f'NaN rate: {{nan_rate:.3f}}'",
-            "expected_behavior": "Low NaN rate, robust execution"
+            "name": "normality_check",
+            "description": "Check residual normality",
+            "test_code": "valid_res = residuals[~np.isnan(residuals)]; shapiro_stat, p_value = stats.shapiro(valid_res) if len(valid_res) > 2 else (np.nan, np.nan); stats = {{'shapiro_stat': shapiro_stat, 'p_value': p_value}}; details = f'Shapiro p-value: {{p_value:.4f}}'",
+            "reason": "Non-normal residuals suggest model misspecification; transformations or different models may improve fit."
+        }},
+        {{
+            "name": "outlier_detection",
+            "description": "Detect outlier proportion in residuals",
+            "test_code": "valid_res = residuals[~np.isnan(residuals)]; std = np.std(valid_res); outliers = np.sum(np.abs(valid_res) > 3 * std); outlier_rate = outliers / len(valid_res) if len(valid_res) > 0 else 0; stats = {{'outlier_rate': outlier_rate}}; details = f'Outlier rate: {{outlier_rate:.3f}}'",
+            "reason": "High outliers indicate the function fails on certain inputs; robust methods or case handling could help."
         }}
     ]
 }}
 """
         return prompt
 
-    def _parse_llm_tools_response(self, response: str) -> List[Dict]:
-        """Parse LLM response to extract evaluation tools"""
-        try:
-            # Try to extract JSON from response
-            start_idx = response.find("{")
-            end_idx = response.rfind("}") + 1
-
-            if start_idx != -1 and end_idx != -1:
-                json_str = response[start_idx:end_idx]
-                parsed = json.loads(json_str)
-                return parsed.get("evaluation_tools", [])
-
-        except Exception as e:
-            logger.warning(f"Failed to parse LLM tools response: {e}")
-
-        return self._get_default_evaluation_tools()
-
-    def _get_default_evaluation_tools(self) -> List[Dict]:
-        """Default evaluation tools khi LLM không available"""
-        return [
-            {
-                "name": "accuracy_test",
-                "description": "Evaluate prediction accuracy using MSE",
-                "test_code": """
-mse = np.mean((predictions - ground_truth) ** 2)
-score = 1.0 / (1.0 + mse)
-passed = score > 0.7
-details = f'MSE: {mse:.6f}, Accuracy Score: {score:.3f}'
-weaknesses = ['High prediction error'] if not passed else []
-suggestions = ['Improve model accuracy', 'Check feature engineering'] if not passed else []
-""",
-                "expected_behavior": "Low mean squared error",
-            },
-            {
-                "name": "robustness_test",
-                "description": "Test function robustness and NaN handling",
-                "test_code": """
-nan_count = np.sum(np.isnan(predictions))
-nan_rate = nan_count / len(predictions)
-score = max(0, 1 - nan_rate * 5)
-passed = nan_rate < 0.05
-details = f'NaN rate: {nan_rate:.3f}, Robustness Score: {score:.3f}'
-weaknesses = ['Poor numerical stability', 'NaN generation'] if not passed else []
-suggestions = ['Add input validation', 'Handle edge cases'] if not passed else []
-""",
-                "expected_behavior": "Stable execution with minimal NaN outputs",
-            },
-            {
-                "name": "correlation_test",
-                "description": "Evaluate correlation with ground truth",
-                "test_code": """
-valid_mask = ~(np.isnan(predictions) | np.isnan(ground_truth))
-if np.sum(valid_mask) > 1:
-    corr = np.corrcoef(predictions[valid_mask], ground_truth[valid_mask])[0, 1]
-else:
-    corr = 0
-score = max(0, corr)
-passed = corr > 0.5
-details = f'Correlation: {corr:.3f}'
-weaknesses = ['Poor correlation with target'] if not passed else []
-suggestions = ['Review feature selection', 'Check model assumptions'] if not passed else []
-""",
-                "expected_behavior": "Strong positive correlation with ground truth",
-            },
-        ]
-
-
 class FunctionEvaluator:
-    """Main evaluator để đánh giá function và extract insights"""
-
     def __init__(self, llm_client=None, timeout_seconds: int = 30):
         self.sandbox = FunctionSandbox(timeout_seconds)
         self.tool_generator = EvaluationToolGenerator(llm_client)
         self.data_loader = DatasetLoader()
+        self.llm_client = llm_client
 
     def evaluate_function(
-        self, function_code: str, problem_name: str
+        self, function_code: str, problem_name: str = None, residuals: np.ndarray = None, T: int = 100
     ) -> FunctionAnalysis:
-        """
-        Đánh giá toàn diện function trên dataset
-        Returns: FunctionAnalysis với weaknesses và suggestions
-        """
         try:
-            # Load training dataset
-            X, y = self.data_loader.load_train_dataset(problem_name)
-            logger.info(f"Evaluating function on {len(X)} training samples")
-
-            # Execute function in sandbox
-            predictions, success, error_msg = self.sandbox.execute_function(
-                function_code, X
-            )
-
-            if not success:
-                return FunctionAnalysis(
-                    function_code=function_code,
-                    dataset_performance={"error": error_msg},
-                    evaluation_results=[],
-                    overall_weaknesses=[f"Execution failed: {error_msg}"],
-                    improvement_suggestions=[
-                        "Fix syntax errors",
-                        "Handle input validation",
-                    ],
-                    confidence_score=0.0,
+            X = None
+            y = None
+            samples_str = None
+            if residuals is None:
+                if problem_name is None:
+                    raise ValueError("Either problem_name or residuals must be provided")
+                X, y = self.data_loader.load_train_dataset(problem_name, T=T)
+                logger.info(f"Evaluating function on {len(X)} training samples")
+                predictions, success, error_msg = self.sandbox.execute_function(
+                    function_code, X
                 )
+                if not success:
+                    return FunctionAnalysis(
+                        function_code=function_code,
+                        dataset_performance={"error": error_msg},
+                        evaluation_results=[],
+                        overall_weaknesses=[f"Execution failed: {error_msg}"],
+                        improvement_suggestions=[
+                            "Fix syntax errors",
+                            "Handle input validation",
+                        ],
+                        confidence_score=0.0,
+                    )
+                residuals = y - predictions
+                samples_str = self._format_samples(X, y, residuals)
 
-            # Generate evaluation tools
+            else:
+                logger.info(f"Evaluating using provided {len(residuals)} residuals")
+
+            analysis = self._compute_mse(residuals)
+
             eval_tools = self.tool_generator.generate_evaluation_tools(
-                function_code, predictions, y
+                function_code, analysis, samples_str
             )
-
-            # Run evaluation tools
             eval_results = []
-            all_weaknesses = []
-            all_suggestions = []
-
+            all_stats = {}
             for tool in eval_tools:
-                result = self._run_evaluation_tool(tool, predictions, y)
+                result = self._run_evaluation_tool(tool, residuals)
                 eval_results.append(result)
-                all_weaknesses.extend(result.weaknesses)
-                all_suggestions.extend(result.suggestions)
-
-            # Calculate dataset performance metrics
-            dataset_perf = self._calculate_performance_metrics(predictions, y)
-
-            # Calculate confidence score
-            confidence = self._calculate_confidence_score(eval_results, dataset_perf)
-
+                all_stats[result.tool_name] = result.stats
+            all_stats['basic'] = analysis
+            if self.llm_client:
+                infer_result = self._infer_analysis(function_code, analysis, all_stats)
+                overall_weaknesses = infer_result.get('weaknesses', [])
+                improvement_suggestions = infer_result.get('suggestions', [])
+                confidence = infer_result.get('confidence_score', 0.0)
+            else:
+                overall_weaknesses = []
+                improvement_suggestions = []
+                confidence = 0.0
             return FunctionAnalysis(
                 function_code=function_code,
-                dataset_performance=dataset_perf,
+                dataset_performance=all_stats,
                 evaluation_results=eval_results,
-                overall_weaknesses=list(set(all_weaknesses)),
-                improvement_suggestions=list(set(all_suggestions)),
+                overall_weaknesses=overall_weaknesses,
+                improvement_suggestions=improvement_suggestions,
                 confidence_score=confidence,
             )
-
         except Exception as e:
             logger.error(f"Function evaluation failed: {e}")
             return FunctionAnalysis(
@@ -427,134 +292,99 @@ class FunctionEvaluator:
                 confidence_score=0.0,
             )
 
+    def _format_samples(self, X: np.ndarray, y: np.ndarray, residuals: np.ndarray) -> str:
+        lines = []
+        for i in range(len(X)):
+            x_str = '[' + ', '.join(f"{val:.4f}" if isinstance(val, (int, float)) else str(val) for val in X[i]) + ']'
+            y_str = f"{y[i]:.4f}" if isinstance(y[i], (int, float)) else str(y[i])
+            r_str = f"{residuals[i]:.4f}" if not np.isnan(residuals[i]) else 'nan'
+            lines.append(f"X{i+1}: {x_str}, y{i+1}: {y_str}, r{i+1}: {r_str}")
+        return '\n'.join(lines)
+
+    def _compute_mse(self, residuals: np.ndarray) -> Dict:
+        valid_mask = ~np.isnan(residuals)
+        valid_res = residuals[valid_mask]
+        if len(valid_res) == 0:
+            return {"mse": float('inf')}
+        mse = np.mean(valid_res ** 2)
+        return {"mse": mse}
+
     def _run_evaluation_tool(
-        self, tool: Dict, predictions: np.ndarray, ground_truth: np.ndarray
+        self, tool: Dict, residuals: np.ndarray
     ) -> EvaluationResult:
-        """Run single evaluation tool"""
         try:
-            # Create execution environment
             exec_globals = {
                 "np": np,
                 "numpy": np,
-                "predictions": predictions,
-                "ground_truth": ground_truth,
+                "residuals": residuals,
+                "stats": stats,
                 "len": len,
                 "abs": abs,
                 "sum": sum,
                 "max": max,
                 "min": min,
             }
-
-            # Execute tool code
             exec(tool["test_code"], exec_globals)
-
-            # Extract results
-            score = exec_globals.get("score", 0.0)
-            passed = exec_globals.get("passed", False)
+            stats_dict = exec_globals.get("stats", {})
             details = exec_globals.get("details", "No details")
-            weaknesses = exec_globals.get("weaknesses", [])
-            suggestions = exec_globals.get("suggestions", [])
-
             return EvaluationResult(
                 tool_name=tool["name"],
-                score=float(score),
+                stats=stats_dict,
                 details=str(details),
-                passed=bool(passed),
-                weaknesses=weaknesses,
-                suggestions=suggestions,
+                reason=tool.get("reason", ""),
             )
-
         except Exception as e:
             return EvaluationResult(
                 tool_name=tool.get("name", "unknown"),
-                score=0.0,
+                stats={},
                 details=f"Tool execution failed: {str(e)}",
-                passed=False,
-                weaknesses=[f"Tool error: {str(e)}"],
-                suggestions=["Fix evaluation tool implementation"],
+                reason=tool.get("reason", ""),
             )
 
-    def _calculate_performance_metrics(
-        self, predictions: np.ndarray, ground_truth: np.ndarray
+    def _infer_analysis(
+        self, function_code: str, basic_analysis: Dict, all_stats: Dict
     ) -> Dict:
-        """Calculate basic performance metrics"""
+        prompt = f"""
+Given the following function code and residual statistics, infer the weaknesses, improvement suggestions, and an overall confidence score (0.0 to 1.0) in the function's performance.
+
+FUNCTION CODE:
+{function_code}
+
+BASIC RESIDUAL ANALYSIS:
+{json.dumps(basic_analysis, indent=2)}
+
+STATISTICS FROM EVALUATION TOOLS:
+{json.dumps(all_stats, indent=2)}
+
+Analyze the statistics to identify potential weaknesses in the function and suggest improvements. Consider aspects like accuracy, bias, robustness, residual distribution, and outliers.
+
+Return in JSON format:
+{{
+    "weaknesses": ["list of weaknesses"],
+    "suggestions": ["list of suggestions"],
+    "confidence_score": 0.85
+}}
+"""
         try:
-            valid_mask = ~(np.isnan(predictions) | np.isnan(ground_truth))
-            valid_pred = predictions[valid_mask]
-            valid_gt = ground_truth[valid_mask]
-
-            if len(valid_pred) == 0:
-                return {"error": "No valid predictions for metrics calculation"}
-
-            metrics = {
-                "mse": float(np.mean((valid_pred - valid_gt) ** 2)),
-                "mae": float(np.mean(np.abs(valid_pred - valid_gt))),
-                "rmse": float(np.sqrt(np.mean((valid_pred - valid_gt) ** 2))),
-                "correlation": (
-                    float(np.corrcoef(valid_pred, valid_gt)[0, 1])
-                    if len(valid_pred) > 1
-                    else 0.0
-                ),
-                "r2_score": float(
-                    1
-                    - np.sum((valid_gt - valid_pred) ** 2)
-                    / np.sum((valid_gt - np.mean(valid_gt)) ** 2)
-                ),
-                "valid_ratio": float(len(valid_pred) / len(predictions)),
-                "prediction_std": float(np.std(valid_pred)),
-                "bias": float(np.mean(valid_pred - valid_gt)),
-            }
-
-            return metrics
-
+            if hasattr(self.llm_client, "draw_samples"):
+                response = self.llm_client.draw_samples(prompt)[0]
+            else:
+                response = str(self.llm_client.generate(prompt))
+            start_idx = response.find("{")
+            end_idx = response.rfind("}") + 1
+            if start_idx != -1 and end_idx != -1:
+                json_str = response[start_idx:end_idx]
+                parsed = json.loads(json_str)
+                return parsed
         except Exception as e:
-            return {"error": f"Metrics calculation failed: {str(e)}"}
-
-    def _calculate_confidence_score(
-        self, eval_results: List[EvaluationResult], dataset_perf: Dict
-    ) -> float:
-        """Calculate overall confidence score"""
-        try:
-            if not eval_results:
-                return 0.0
-
-            # Average score from evaluation tools
-            tool_scores = [
-                r.score for r in eval_results if isinstance(r.score, (int, float))
-            ]
-            avg_tool_score = np.mean(tool_scores) if tool_scores else 0.0
-
-            # Performance-based score
-            perf_score = 0.0
-            if "correlation" in dataset_perf:
-                perf_score += max(0, dataset_perf["correlation"]) * 0.4
-            if "valid_ratio" in dataset_perf:
-                perf_score += dataset_perf["valid_ratio"] * 0.3
-            if "r2_score" in dataset_perf:
-                perf_score += max(0, dataset_perf["r2_score"]) * 0.3
-
-            # Combined confidence score
-            confidence = avg_tool_score * 0.6 + perf_score * 0.4
-            return float(np.clip(confidence, 0.0, 1.0))
-
-        except Exception:
-            return 0.0
-
-
-# Utility functions for integration với sampler.py
-
+            logger.warning(f"LLM inference failed: {e}")
+        return {"weaknesses": [], "suggestions": [], "confidence_score": 0.0}
 
 def extract_function_insights(
-    function_code: str, problem_name: str, llm_client=None
+    function_code: str, problem_name: str = None, llm_client=None, residuals: np.ndarray = None, T: int = 100
 ) -> Dict:
-    """
-    Main function để extract insights từ function code
-    Dùng trong sampler.py để guide LLM generation
-    """
     evaluator = FunctionEvaluator(llm_client)
-    analysis = evaluator.evaluate_function(function_code, problem_name)
-
-    # Format insights for sampler
+    analysis = evaluator.evaluate_function(function_code, problem_name, residuals=residuals, T=T)
     insights = {
         "weaknesses": analysis.overall_weaknesses,
         "suggestions": analysis.improvement_suggestions,
@@ -563,73 +393,58 @@ def extract_function_insights(
         "detailed_evaluations": [
             {
                 "tool": result.tool_name,
-                "score": result.score,
-                "passed": result.passed,
+                "stats": result.stats,
                 "details": result.details,
+                "reason": result.reason,
             }
             for result in analysis.evaluation_results
         ],
     }
-
     return insights
 
-
 def create_improvement_prompt(insights: Dict, base_function: str) -> str:
-    """
-    Create prompt for LLM để improve function based on insights
-    """
     weaknesses_text = "\n".join([f"- {w}" for w in insights.get("weaknesses", [])])
     suggestions_text = "\n".join([f"- {s}" for s in insights.get("suggestions", [])])
-
     prompt = f"""
 Based on the analysis of the current function, here are the identified issues and suggestions:
-
 CURRENT FUNCTION:
 {base_function}
-
 IDENTIFIED WEAKNESSES:
 {weaknesses_text}
-
 IMPROVEMENT SUGGESTIONS:
 {suggestions_text}
-
 PERFORMANCE METRICS:
 {json.dumps(insights.get('performance_metrics', {}), indent=2)}
-
 Please generate an improved version of this function that addresses the identified weaknesses and follows the suggestions. Focus on:
 1. Fixing numerical stability issues
 2. Improving prediction accuracy  
 3. Enhancing robustness
-4. Better correlation with ground truth
-
+4. Achieving better residual properties (low bias, normal distribution, no outliers)
 Generate a new function implementation:
 """
-
     return prompt
 
-
 if __name__ == "__main__":
-    # Example usage
-
-    # Test function code
     test_function = '''
 def equation(x, v, params):
-    """Test oscillator equation"""
     return -params[0] * x[0] - params[1] * v[0] + params[2]
 '''
-
-    # Extract insights
     evaluator = FunctionEvaluator()
     available_datasets = evaluator.data_loader.get_available_datasets()
-
     print("Available datasets:", available_datasets)
-
     if available_datasets:
         problem = available_datasets[0]
         print(f"\nAnalyzing function on {problem} dataset...")
-
         analysis = evaluator.evaluate_function(test_function, problem)
-
+        print(f"\nAnalysis Results:")
+        print(f"Confidence Score: {analysis.confidence_score:.3f}")
+        print(f"Weaknesses: {analysis.overall_weaknesses}")
+        print(f"Suggestions: {analysis.improvement_suggestions}")
+        print(f"Performance: {analysis.dataset_performance}")
+    else:
+        example_residuals = np.random.normal(0, 1, 100)  
+        print("\nAnalyzing with simulated residuals...")
+        analysis = evaluator.evaluate_function(test_function, residuals=example_residuals)
         print(f"\nAnalysis Results:")
         print(f"Confidence Score: {analysis.confidence_score:.3f}")
         print(f"Weaknesses: {analysis.overall_weaknesses}")
